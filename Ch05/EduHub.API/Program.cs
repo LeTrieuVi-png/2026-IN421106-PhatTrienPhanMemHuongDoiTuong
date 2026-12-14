@@ -45,16 +45,21 @@ builder.Services.AddSwaggerGen(c =>
 builder.Services.AddDbContext<EduHubDbContext>(o =>
     o.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
 
-// --- ASP.NET Core Identity: người dùng, vai trò, claim (lưu bằng EF Core) ---
-// TODO 3.10: builder.Services.AddIdentityCore<AppUser>(...).AddRoles<AppRole>().AddEntityFrameworkStores<EduHubDbContext>()
-//            Luật mật khẩu: tối thiểu 8 ký tự, có chữ hoa, có chữ số; email không được trùng.
+// --- ASP.NET Core Identity: người dùng, vai trò, claim (lưu bằng EF Core) --- (3.10)
+builder.Services.AddIdentityCore<AppUser>(o =>
+    {
+        o.Password.RequiredLength = 8;
+        o.Password.RequireDigit = true;
+        o.Password.RequireUppercase = true;
+        o.User.RequireUniqueEmail = true;
+    })
+    .AddRoles<AppRole>()
+    .AddEntityFrameworkStores<EduHubDbContext>();
 
 builder.Services.AddSingleton(TimeProvider.System);
-// TODO 1.7: đăng ký IPasswordHasher -> Argon2PasswordHasher (Singleton)
-// TODO 1.8: thay hasher mặc định (PBKDF2) của Identity bằng Argon2id:
-//           IPasswordHasher<AppUser> -> IdentityArgon2Hasher (Scoped, đăng ký SAU AddIdentityCore)
-builder.Services.AddSingleton<EduHub.Application.Auth.IPasswordHasher, Argon2PasswordHasher>();
-builder.Services.AddScoped<Microsoft.AspNetCore.Identity.IPasswordHasher<AppUser>, IdentityArgon2Hasher>();
+builder.Services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();            // 1.7
+// Thay hasher mặc định (PBKDF2) của Identity bằng Argon2id — đăng ký SAU AddIdentityCore
+builder.Services.AddScoped<IPasswordHasher<AppUser>, IdentityArgon2Hasher>();      // 1.8
 builder.Services.AddSingleton<ITokenService, JwtTokenService>();
 builder.Services.AddSingleton<IQrTokenService, QrTokenService>();
 builder.Services.AddScoped<IAccountRepository, AccountRepository>();
@@ -64,14 +69,32 @@ builder.Services.AddScoped<LoginCommandHandler>();
 builder.Services.AddScoped<RefreshCommandHandler>();
 builder.Services.AddScoped<CheckInService>();
 
-// TODO 2.14: AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(opts => { ... })
-//   - opts.MapInboundClaims = false (giữ tên claim ngắn: sub, email, role)
-//   - TokenValidationParameters: kiểm tra Issuer, Audience, Lifetime, chữ ký (SymmetricSecurityKey từ `secret`)
-//   - ClockSkew = TimeSpan.Zero; NameClaimType = "sub"; RoleClaimType = "role"
-// TODO 3.11: builder.Services.AddAuthorization(Policies.Configure);
+// 2.14: xác thực bằng JWT Bearer
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(opts =>
+    {
+        opts.MapInboundClaims = false;   // giữ nguyên tên claim ngắn: sub, email, role
+        opts.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = jwt["Issuer"],
+            ValidateAudience = true,
+            ValidAudience = jwt["Audience"],
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret)),
+            ClockSkew = TimeSpan.Zero,       // hết hạn là 401 ngay
+            NameClaimType = "sub",
+            RoleClaimType = "role"           // để IsInRole / RequireRole đọc đúng claim "role"
+        };
+    });
+builder.Services.AddAuthorization(Policies.Configure);   // 3.11
 
-// TODO 5.1: CORS — AddCors với policy tên "EduHubWeb": chỉ cho origin trong Cors:AllowedOrigins,
-//           method GET/POST/DELETE, header Authorization và Content-Type (KHÔNG dùng AllowAnyOrigin)
+// 5.1: CORS — chỉ cho phép web front-end đã biết gọi API từ trình duyệt
+builder.Services.AddCors(o => o.AddPolicy("EduHubWeb", p => p
+    .WithOrigins(builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [])
+    .WithMethods("GET", "POST", "DELETE")
+    .WithHeaders("Authorization", "Content-Type")));
 
 // --- Rate limiting: chống dò mật khẩu và thử QR hàng loạt ---
 builder.Services.AddRateLimiter(o =>
@@ -96,11 +119,16 @@ using (var scope = app.Services.CreateScope())
         scope.ServiceProvider.GetRequiredService<RoleManager<AppRole>>());
 }
 
-// TODO 5.2: khi KHÔNG phải môi trường Development: app.UseHsts() và app.UseHttpsRedirection()
+// 5.2: ngoài môi trường Development thì bắt buộc dùng HTTPS
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHsts();               // bảo trình duyệt luôn dùng HTTPS với site này
+    app.UseHttpsRedirection();   // http:// tự chuyển sang https://
+}
 
 app.UseSwagger();
 app.UseSwaggerUI();
-// TODO 5.3: app.UseCors("EduHubWeb");   // đặt trước Authentication
+app.UseCors("EduHubWeb");   // 5.3: đặt trước Authentication
 app.UseAuthentication();   // phải đứng TRƯỚC UseAuthorization
 app.UseRateLimiter();      // đặt sau Authentication để giới hạn theo từng người dùng
 app.UseAuthorization();
