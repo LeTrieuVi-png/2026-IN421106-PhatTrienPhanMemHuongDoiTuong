@@ -33,11 +33,26 @@ public class CheckInService(IQrTokenService qr, ICheckInRepository repo, TimePro
 
     public async Task<CheckInResult> CheckInAsync(Guid memberId, Guid eventId, string qrPayload, CancellationToken ct = default)
     {
-        // TODO 4.7: sự kiện không tồn tại => EventNotFound
-        // TODO 4.8: qr.Validate(...): Expired => ExpiredQr; không Valid HOẶC eventId trong QR khác eventId đang check-in => InvalidQr
-        // TODO 4.9: tìm đăng ký của member; không có hoặc đã Cancelled => NotRegistered
-        // TODO 4.10: đã check-in rồi => AlreadyCheckedIn
-        // TODO 4.11: tạo CheckIn.CreateForRegistration(reg.Id), gọi Verify(clock.GetUtcNow().UtcDateTime), lưu, trả Success
-        throw new NotImplementedException();
+        // 4.7: sự kiện không tồn tại
+        if (!await repo.EventExistsAsync(eventId, ct))
+            return new(CheckInOutcome.EventNotFound);
+
+        // 4.8: chữ ký đúng, chưa hết hạn, và QR thuộc đúng sự kiện này
+        var check = qr.Validate(qrPayload, out var payloadEventId);
+        if (check == QrValidation.Expired) return new(CheckInOutcome.ExpiredQr);
+        if (check != QrValidation.Valid || payloadEventId != eventId) return new(CheckInOutcome.InvalidQr);
+
+        // 4.9: member phải đã đăng ký (và chưa huỷ) sự kiện
+        var reg = await repo.FindRegistrationAsync(memberId, eventId, ct);
+        if (reg is null || reg.Status == "Cancelled") return new(CheckInOutcome.NotRegistered);
+
+        // 4.10: chống check-in trùng
+        if (await repo.CheckInExistsAsync(reg.Id, ct)) return new(CheckInOutcome.AlreadyCheckedIn);
+
+        // 4.11: tạo bản ghi CheckIn, xác nhận, lưu
+        var checkIn = CheckIn.CreateForRegistration(reg.Id);
+        checkIn.Verify(clock.GetUtcNow().UtcDateTime);
+        await repo.AddAsync(checkIn, ct);
+        return new(CheckInOutcome.Success, checkIn.CheckedInAt);
     }
 }
